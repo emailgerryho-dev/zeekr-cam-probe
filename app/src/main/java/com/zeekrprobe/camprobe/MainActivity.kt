@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -33,23 +34,30 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
- * CamProbe - 极氪车机摄像头探测器
+ * CamProbe - 极氪车机摄像头 + 车辆数据探测器
  *
- * 三个测试，全部只用普通 CAMERA 运行时权限，不需要 Shizuku/root：
- *  1. 枚举: getCameraIdList() + 每颗摄像头的能力表(朝向/分辨率/格式/并发组合)，识别四合一合成流
- *  2. 单摄开流: 逐颗打开并实际推流 3 秒，验证「能打开」且「能出帧」
- *  3. 并发测试: 同时保持多路开启 + 多路同时推流，测独占策略
+ * 摄像头(普通 CAMERA 权限, 不需要 Shizuku/root):
+ *  [1] 枚举: getCameraIdList() + 能力表(朝向/分辨率/格式), 识别四合一合成流
+ *  [2] 单摄开流: 逐颗打开推流 3 秒, 验证能打开且能出帧
+ *  [3] 并发: 同时保持多路开启 + 同时推流
  *
- * 环视冲突测试: 先挂 R 挡唤起 360 环视，回到本 App 再点 [2]，看同一路报什么错。
+ * 车辆数据(纯反射调用 android.car, 普通应用权限):
+ *  [4] 车辆数据: 探测 CarService / 可见属性表 / 标准属性 ID(电量.车速.门锁.挡位.胎压等) / 5 秒订阅实时值
+ *  [5] 传感器: SensorManager 全量清单(车厂自定义传感器会暴露在这里)
+ *  [6] 系统信息: Build 指纹 / 全部 system features / SystemProperties(含相机白名单属性)
  */
 @Suppress("DEPRECATION")
 class MainActivity : Activity() {
@@ -66,6 +74,43 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "CamProbe"
         private const val REQ_CAMERA = 1001
+
+        // AOSP VehiclePropertyIds (十进制, 已对源码校准)
+        private val KNOWN_PROPS = listOf(
+            "INFO_VIN" to 286261504,
+            "INFO_MAKE(品牌)" to 286261505,
+            "INFO_MODEL(型号)" to 286261506,
+            "INFO_MODEL_YEAR(年款)" to 289407235,
+            "INFO_FUEL_CAPACITY(油箱容量ml)" to 291504388,
+            "INFO_FUEL_TYPE" to 289472773,
+            "INFO_EV_BATTERY_CAPACITY(电池容量Wh)" to 291504390,
+            "INFO_EV_CONNECTOR_TYPE" to 289472775,
+            "PERF_ODOMETER(总里程km)" to 291504644,
+            "PERF_VEHICLE_SPEED(车速m/s)" to 291504647,
+            "PERF_STEERING_ANGLE(方向盘角)" to 291504649,
+            "FUEL_LEVEL(油量ml)" to 291504903,
+            "FUEL_LEVEL_LOW(低油量)" to 287310853,
+            "EV_BATTERY_LEVEL(电池电量Wh)" to 291504905,
+            "EV_BATTERY_INSTANTANEOUS_CHARGE_RATE(瞬时充电功率)" to 291504908,
+            "RANGE_REMAINING(剩余续航m)" to 291504904,
+            "DOOR_LOCK(车门锁)" to 371198722,
+            "DOOR_POS(车门位置)" to 373295872,
+            "GEAR_SELECTION(挡位)" to 289408000,
+            "CURRENT_GEAR(当前挡)" to 289408001,
+            "IGNITION_STATE(点火状态)" to 289408009,
+            "PARKING_BRAKE_ON(手刹)" to 287310850,
+            "ABS_ACTIVE" to 287310858,
+            "TIRE_PRESSURE(胎压kPa)" to 392168201,
+            "ENGINE_OIL_LEVEL(机油位)" to 289407747,
+            "ENGINE_COOLANT_TEMP(冷却液温)" to 291504897,
+            "EV_CHARGE_PORT_OPEN(充电口开)" to 287310602,
+            "EV_CHARGE_PORT_CONNECTED(充电枪插)" to 287310603,
+            "FUEL_DOOR_OPEN(油箱盖)" to 287310600,
+            "NIGHT_MODE(夜模式)" to 287310855,
+            "ENV_OUTSIDE_TEMPERATURE(车外温度)" to 291505923
+        )
+
+        private val PROP_NAME = KNOWN_PROPS.associate { (n, id) -> id to n }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -74,8 +119,9 @@ class MainActivity : Activity() {
         buildUi()
         camThread = HandlerThread("cam-probe").also { it.start() }
         camHandler = Handler(camThread!!.looper)
-        log("CamProbe 启动。操作顺序: [1] 枚举 -> [2] 单摄开流 -> [3] 并发 -> 导出/复制日志发回")
-        log("环视冲突测试: 先挂 R 挡唤起 360 影像, 回桌面打开本 App 再点 [2]")
+        log("CamProbe v1.1.0 启动")
+        log("摄像头: [1]枚举 [2]单摄开流 [3]并发 | 车辆: [4]车辆数据 [5]传感器 [6]系统信息")
+        log("环视冲突测试: 先挂 R 挡唤起 360 影像, 回本 App 再点 [2]")
         ensurePermission()
     }
 
@@ -103,11 +149,16 @@ class MainActivity : Activity() {
         row1.addView(btn("2 单摄开流") { runIfPermitted { openEach() } })
         row1.addView(btn("3 并发测试") { runIfPermitted { concurrent() } })
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(btn("导出日志") { exportLog() })
-        row2.addView(btn("复制日志") { copyLog() })
-        row2.addView(btn("清空") { logBuf.clear(); logView.text = "" })
+        row2.addView(btn("4 车辆数据") { runBg { probeCar() } })
+        row2.addView(btn("5 传感器") { runBg { probeSensors() } })
+        row2.addView(btn("6 系统信息") { runBg { probeSystem() } })
+        val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row3.addView(btn("导出日志") { exportLog() })
+        row3.addView(btn("复制日志") { copyLog() })
+        row3.addView(btn("清空") { logBuf.clear(); logView.text = "" })
         root.addView(row1)
         root.addView(row2)
+        root.addView(row3)
         scroll = ScrollView(this)
         logView = TextView(this).apply {
             typeface = Typeface.MONOSPACE
@@ -130,6 +181,9 @@ class MainActivity : Activity() {
     }
 
     private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
+
+    private fun runBg(action: () -> Unit) =
+        thread { try { action() } catch (t: Throwable) { log("!! 线程异常: $t") } }
 
     // ---------- 权限 ----------
 
@@ -155,24 +209,21 @@ class MainActivity : Activity() {
             ensurePermission()
             return
         }
-        thread { try { action() } catch (t: Throwable) { log("!! 测试线程异常: $t") } }
+        runBg(action)
     }
 
-    // ---------- 1. 枚举 ----------
+    // ---------- 1. 枚举摄像头 ----------
 
     private fun enumerate() {
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        log("===== 设备信息 =====")
-        log("MODEL=${Build.MODEL} DEVICE=${Build.DEVICE} PRODUCT=${Build.PRODUCT}")
-        log("SDK=${Build.VERSION.SDK_INT} BRAND=${Build.BRAND} MANUFACTURER=${Build.MANUFACTURER}")
-        log("FINGERPRINT=${Build.FINGERPRINT}")
+        log("===== 摄像头枚举 =====")
         val ids = try { cm.cameraIdList } catch (t: Throwable) { log("!! getCameraIdList 失败: $t"); return }
-        log("===== 枚举: 共 ${ids.size} 个摄像头 ${ids.joinToString(prefix="[", postfix="]")} =====")
+        log("共 ${ids.size} 个摄像头 ${ids.joinToString(prefix = "[", postfix = "]")}")
         for (id in ids) dumpCamera(cm, id)
         if (Build.VERSION.SDK_INT >= 30) {
             try {
                 val combos = cm.concurrentCameraIds
-                log("===== 官方并发组合: ${combos.size} 组 =====")
+                log("官方并发组合: ${combos.size} 组")
                 if (combos.isEmpty()) log("  (无声明)")
                 for (c in combos) log("  ${c.joinToString(" + ")}")
             } catch (t: Throwable) { log("  concurrentCameraIds 读取失败: $t") }
@@ -211,7 +262,7 @@ class MainActivity : Activity() {
             val probe = pickYuvSize(sizes)
             if (probe != null) {
                 val minDur = try { map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, probe) } catch (t: Throwable) { -1L }
-                if (minDur > 0) log("    -> 开流测试将用 ${probe.width}x${probe.height}, 该尺寸上限约 ${"%.1f".format(1e9 / minDur)} fps")
+                if (minDur > 0) log("    -> 开流将用 ${probe.width}x${probe.height}, 上限约 ${"%.1f".format(1e9 / minDur)} fps")
             }
         }
     }
@@ -224,7 +275,6 @@ class MainActivity : Activity() {
         log("  SurfaceTexture(预览): ${sizes.size} 种, Top: $top")
     }
 
-    /** 标记疑似四合一合成流的尺寸: 极氪 7X 实测为 1280x5140(EXTERNAL 相机); 其他长条按比例>=3:1 推断 */
     private fun compositeTag(s: Size): String {
         if (s.width == 1280 && s.height == 5140) return "  <<极氪7X实测合成流尺寸>>"
         val ratio = maxOf(s.width, s.height).toFloat() / minOf(s.width, s.height)
@@ -264,15 +314,14 @@ class MainActivity : Activity() {
             ?: run { log("  无能力表, 跳过"); return }
         val yuv = try { map.getOutputSizes(ImageFormat.YUV_420_888) } catch (t: Throwable) { null }
         if (yuv != null && yuv.isNotEmpty()) {
-            val size = pickYuvSize(yuv)!!
-            streamImageReader(dev, size)
+            streamImageReader(dev, pickYuvSize(yuv)!!)
         } else {
             val st = try { map.getOutputSizes(SurfaceTexture::class.java) } catch (t: Throwable) { null }
             val priv = try { map.getOutputSizes(ImageFormat.PRIVATE) } catch (t: Throwable) { null }
             val all = ((st?.toList() ?: emptyList()) + (priv?.toList() ?: emptyList()))
                 .distinctBy { it.width to it.height }
             val size = all.maxByOrNull { it.width.toLong() * it.height }
-            if (size == null) { log("  无 YUV 也无预览/PRIVATE 尺寸, 跳过出帧验证"); return }
+            if (size == null) { log("  无 YUV 也无预览/PRIVATE 尺寸, 跳过"); return }
             log("  无 YUV 输出(疑似合成流/私有流), 改用 SurfaceTexture 验证 ${size.width}x${size.height}")
             streamSurfaceTexture(dev, size)
         }
@@ -374,7 +423,7 @@ class MainActivity : Activity() {
                     val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                     val yuv = try { map?.getOutputSizes(ImageFormat.YUV_420_888) } catch (t: Throwable) { null }
                     val size = pickYuvSize(yuv)
-                    if (size == null) { log("  $id 无 YUV 尺寸, 并发推流跳过该路"); continue }
+                    if (size == null) { log("  $id 无 YUV 尺寸, 跳过该路"); continue }
                     val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
                     val frames = AtomicInteger(0)
                     reader.setOnImageAvailableListener({ r2 ->
@@ -415,8 +464,6 @@ class MainActivity : Activity() {
         log("===== 并发测试结束 =====")
     }
 
-    // ---------- 打开辅助 ----------
-
     private data class OpenResult(val dev: CameraDevice?, val error: String?)
 
     private fun openBlocking(cm: CameraManager, id: String, timeoutSec: Long = 8): OpenResult {
@@ -449,22 +496,253 @@ class MainActivity : Activity() {
         else OpenResult(null, err[0] ?: "未知错误")
     }
 
-    private fun camErrName(e: Int) = when (e) {
-        CameraDevice.StateCallback.ERROR_CAMERA_IN_USE -> "ERROR_CAMERA_IN_USE(1,被占用)"
-        CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE -> "ERROR_MAX_CAMERAS_IN_USE(2,达同时开启上限)"
-        CameraDevice.StateCallback.ERROR_CAMERA_DISABLED -> "ERROR_CAMERA_DISABLED(3,被策略禁用)"
-        CameraDevice.StateCallback.ERROR_CAMERA_DEVICE -> "ERROR_CAMERA_DEVICE(4,设备错误)"
-        CameraDevice.StateCallback.ERROR_CAMERA_SERVICE -> "ERROR_CAMERA_SERVICE(5,服务错误)"
-        else -> "ERROR_$e"
+    // ---------- 4. 车辆数据探测(纯反射, 不依赖 android.car 编译时类库) ----------
+
+    private fun rootCause(t: Throwable): Throwable {
+        var c = t
+        while (c is InvocationTargetException && c.targetException != null) c = c.targetException!!
+        return c
     }
 
-    private fun caeReason(r: Int) = when (r) {
-        CameraAccessException.CAMERA_IN_USE -> "CAMERA_IN_USE(4,被占用)"
-        CameraAccessException.MAX_CAMERAS_IN_USE -> "MAX_CAMERAS_IN_USE(5,达上限)"
-        CameraAccessException.CAMERA_DISABLED -> "CAMERA_DISABLED(1,被禁用)"
-        CameraAccessException.CAMERA_DISCONNECTED -> "CAMERA_DISCONNECTED(2,未连接)"
-        CameraAccessException.CAMERA_ERROR -> "CAMERA_ERROR(3)"
-        else -> "reason=$r"
+    private fun propName(pid: Int) = PROP_NAME[pid] ?: "PROP_$pid"
+
+    private fun probeCar() {
+        log("===== 车辆数据探测 =====")
+        val carClass = try {
+            Class.forName("android.car.Car")
+        } catch (t: Throwable) {
+            log("[X] android.car.Car 类不存在 -> 非标准 AAOS 或 Car 框架未装载(可尝试云端 API 方案)")
+            return
+        }
+        log("[OK] android.car.Car 类存在")
+
+        val car: Any = try {
+            val c = carClass.getMethod("createCar", Context::class.java).invoke(null, this)
+            carClass.getMethod("connect").invoke(c)
+            val isConn = carClass.getMethod("isConnected")
+            var ok = false
+            var i = 0
+            while (i < 30) {
+                if (isConn.invoke(c) as Boolean) { ok = true; break }
+                Thread.sleep(200); i++
+            }
+            if (!ok) { log("[X] CarService 连接 6s 超时 -> 框架存在但服务不可用"); return }
+            log("[OK] CarService 已连接")
+            c
+        } catch (t: Throwable) {
+            log("[X] 创建/连接 Car 失败: ${rootCause(t).javaClass.simpleName}: ${rootCause(t).message?.take(100)}")
+            return
+        }
+
+        try {
+            // 可用 Car 服务清单
+            val getMgr = carClass.getMethod("getCarManager", String::class.java)
+            val services = listOf(
+                "property", "info", "hvac", "sensor", "audio", "power", "package",
+                "drivingstate", "uxrestriction", "diagnostic", "occupant_awareness",
+                "media", "navigation", "projection", "watchdog"
+            )
+            val found = mutableListOf<String>()
+            for (s in services) {
+                val m = try { getMgr.invoke(car, s) } catch (t: Throwable) { null }
+                if (m != null) found.add("$s(${m.javaClass.simpleName})")
+            }
+            log("[*] 可用 Car 服务: ${if (found.isEmpty()) "无" else found.joinToString(", ")}")
+
+            val cpm = try { getMgr.invoke(car, "property") } catch (t: Throwable) { null }
+            if (cpm == null) { log("[X] 无 property 服务"); return }
+            val cpmClass = Class.forName("android.car.hardware.property.CarPropertyManager")
+
+            // A. 对第三方可见的属性表
+            val configs: List<*>? = try {
+                cpmClass.getMethod("getPropertyList").invoke(cpm) as List<*>
+            } catch (t: Throwable) {
+                log("[X] getPropertyList 失败: ${rootCause(t).message?.take(100)}"); null
+            }
+            log("[*] 对第三方可见属性(getPropertyList): ${configs?.size ?: 0} 个")
+
+            val cfgClass = Class.forName("android.car.hardware.CarPropertyConfig")
+            val mId = cfgClass.getMethod("getPropertyId")
+            val mAccess = cfgClass.getMethod("getAccess")
+            val mMode = cfgClass.getMethod("getChangeMode")
+            val mAreaIds = cfgClass.getMethod("getAreaIds")
+            val visibleIds = mutableSetOf<Int>()
+            if (configs != null) {
+                for (cfg in configs) {
+                    cfg ?: continue
+                    val pid = mId.invoke(cfg) as Int
+                    visibleIds.add(pid)
+                    val areas = try { (mAreaIds.invoke(cfg) as IntArray).toList() } catch (t: Throwable) { listOf(0) }
+                    log("  可见属性 ${propName(pid)} id=$pid(0x${Integer.toHexString(pid)}) access=${mAccess.invoke(cfg)} mode=${mMode.invoke(cfg)} areas=${areas.take(8)}")
+                    for (a in areas.take(3)) readProp(cpmClass, cpm, pid, a, "    ")
+                }
+            }
+
+            // B. 标准 ID 探测(无论是否可见都试读: SecurityException=存在但被权限挡住)
+            log("[*] 标准属性探测(电量/车速/门锁等 31 项):")
+            for ((name, pid) in KNOWN_PROPS) {
+                if (pid in visibleIds) continue
+                readProp(cpmClass, cpm, pid, 0, "  ")
+            }
+
+            // C. 订阅可见属性 5 秒, 抓实时值
+            if (configs != null && configs.isNotEmpty()) subscribeLive(cpmClass, cpm, configs, mId)
+        } finally {
+            try { carClass.getMethod("disconnect").invoke(car) } catch (_: Throwable) {}
+        }
+        log("===== 车辆数据探测结束 =====")
+    }
+
+    private fun readProp(cpmClass: Class<*>, cpm: Any, pid: Int, area: Int, indent: String) {
+        try {
+            val m: Method = cpmClass.getMethod(
+                "getProperty",
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!
+            )
+            val v = m.invoke(cpm, pid, area)
+            val vClass = Class.forName("android.car.hardware.property.CarPropertyValue")
+            val value = vClass.getMethod("getValue").invoke(v)
+            val status = vClass.getMethod("getStatus").invoke(v)
+            val areaId = vClass.getMethod("getAreaId").invoke(v)
+            log("${indent}[可读] ${propName(pid)} @area=$areaId status=$status 值=${fmtValue(pid, value)}")
+        } catch (t: Throwable) {
+            val root = rootCause(t)
+            val hint = when (root) {
+                is SecurityException -> "【存在但需权限】"
+                is IllegalArgumentException -> "【不存在/未实现】"
+                else -> ""
+            }
+            log("${indent}[X] ${propName(pid)} @area=$area: ${root.javaClass.simpleName}: ${root.message?.take(90)} $hint")
+        }
+    }
+
+    private fun subscribeLive(cpmClass: Class<*>, cpm: Any, configs: List<*>, mId: Method) {
+        log("[*] 订阅可见属性 5 秒, 观察实时值...")
+        try {
+            val cbClass = Class.forName("android.car.hardware.property.CarPropertyManager\$CarPropertyEventCallback")
+            val vClass = Class.forName("android.car.hardware.property.CarPropertyValue")
+            val mPid = vClass.getMethod("getPropertyId")
+            val mVal = vClass.getMethod("getValue")
+            val counts = ConcurrentHashMap<Int, AtomicInteger>()
+            val samples = ConcurrentHashMap<Int, String>()
+            val handler = java.lang.reflect.InvocationHandler { p, method, args ->
+                when (method.name) {
+                    "onChangeEvent" -> {
+                        if (args != null && args.isNotEmpty() && args[0] != null) {
+                            try {
+                                val pid = mPid.invoke(args[0]) as Int
+                                val value = mVal.invoke(args[0])
+                                counts.getOrPut(pid) { AtomicInteger(0) }.incrementAndGet()
+                                samples[pid] = fmtValue(pid, value)
+                            } catch (_: Throwable) {}
+                        }
+                        null
+                    }
+                    "toString" -> "CamProbeCallback"
+                    "hashCode" -> System.identityHashCode(p)
+                    "equals" -> p === args?.getOrNull(0)
+                    else -> null
+                }
+            }
+            val proxy = Proxy.newProxyInstance(cbClass.classLoader, arrayOf(cbClass), handler)
+            val reg = cpmClass.getMethod(
+                "registerCallback", cbClass,
+                Int::class.javaPrimitiveType!!, Float::class.javaPrimitiveType!!
+            )
+            var subscribed = 0
+            for (cfg in configs) {
+                cfg ?: continue
+                val pid = mId.invoke(cfg) as Int
+                try { reg.invoke(cpm, proxy, pid, 5.0f); subscribed++ } catch (_: Throwable) {}
+            }
+            log("  已订阅 $subscribed 个属性, 采样 5 秒...")
+            Thread.sleep(5000)
+            if (counts.isEmpty()) log("  (5 秒内无任何属性事件)")
+            for ((pid, c) in counts) log("  实时: ${propName(pid)} x${c.get()} 最近值=${samples[pid]}")
+            try { cpmClass.getMethod("unregisterCallback", cbClass).invoke(cpm, proxy) } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            log("  订阅失败: ${rootCause(t).message?.take(100)}")
+        }
+    }
+
+    private fun fmtValue(pid: Int, v: Any?): String {
+        if (v == null) return "null"
+        val base = when (v) {
+            is IntArray -> v.joinToString(prefix = "[", postfix = "]")
+            is FloatArray -> v.joinToString(prefix = "[", postfix = "]")
+            is LongArray -> v.joinToString(prefix = "[", postfix = "]")
+            is Array<*> -> v.joinToString(prefix = "[", postfix = "]")
+            is ByteArray -> "byte[${v.size}]"
+            else -> v.toString()
+        }
+        val dec = when (pid) {
+            289408009 -> (v as? Int)?.let {
+                " (" + (mapOf(0 to "UNDEFINED", 1 to "LOCK", 2 to "OFF", 3 to "ACC", 4 to "ON", 5 to "START")[it] ?: "?") + ")"
+            } ?: ""
+            289408000, 289408001 -> (v as? Int)?.let { g ->
+                val s = buildString {
+                    if (g and 1 != 0) append("N "); if (g and 2 != 0) append("R ")
+                    if (g and 4 != 0) append("P "); if (g and 8 != 0) append("D ")
+                    if (g and 16 != 0) append("1 "); if (g and 32 != 0) append("2 ")
+                }.trim()
+                if (s.isNotEmpty()) " ($s)" else ""
+            } ?: ""
+            291504905 -> (v as? Float)?.let { "  <<电池电量 ${"%.0f".format(it)}Wh, 除以 INFO_EV_BATTERY_CAPACITY 即 SOC%>>" } ?: ""
+            291504647 -> (v as? Float)?.let { " (${"%.1f".format(it * 3.6f)} km/h)" } ?: ""
+            291504904 -> (v as? Float)?.let { " (${"%.1f".format(it / 1000f)} km)" } ?: ""
+            291504644 -> (v as? Float)?.let { " (${"%.1f".format(it)} km)" } ?: ""
+            291504903 -> (v as? Float)?.let { " (${"%.0f".format(it)} ml)" } ?: ""
+            else -> ""
+        }
+        return base + dec
+    }
+
+    // ---------- 5. 传感器探测 ----------
+
+    private fun probeSensors() {
+        log("===== 传感器探测 =====")
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        if (sm == null) { log("无 SensorManager"); return }
+        val list = sm.getSensorList(android.hardware.Sensor.TYPE_ALL)
+        log("共 ${list.size} 个传感器(车厂自定义传感器会以非标准 type 暴露):")
+        for (s in list) {
+            log("  [type=${s.type}] ${s.name} | typeStr=${s.stringType} | vendor=${s.vendor} | range=${s.maximumRange} | minDelay=${s.minDelay}us")
+        }
+        log("===== 传感器结束 =====")
+    }
+
+    // ---------- 6. 系统信息探测 ----------
+
+    private fun probeSystem() {
+        log("===== 系统信息 =====")
+        log("MODEL=${Build.MODEL} DEVICE=${Build.DEVICE} PRODUCT=${Build.PRODUCT}")
+        log("BRAND=${Build.BRAND} MANUFACTURER=${Build.MANUFACTURER} HARDWARE=${Build.HARDWARE} BOARD=${Build.BOARD}")
+        log("SDK=${Build.VERSION.SDK_INT} INCREMENTAL=${Build.VERSION.INCREMENTAL}")
+        log("FINGERPRINT=${Build.FINGERPRINT}")
+        val pm = packageManager
+        val feats = pm.systemAvailableFeatures.mapNotNull { it.name }.sorted()
+        log("[*] 系统特性 ${feats.size} 项:")
+        for (f in feats) log("  $f")
+        log("关键: type.automotive=${pm.hasSystemFeature("android.hardware.type.automotive")} " +
+            "gps=${pm.hasSystemFeature("android.hardware.location.gps")} " +
+            "camera.any=${pm.hasSystemFeature("android.hardware.camera.any")} " +
+            "wifi=${pm.hasSystemFeature("android.hardware.wifi")}")
+        log("[*] SystemProperties 读取尝试:")
+        try {
+            val spClass = Class.forName("android.os.SystemProperties")
+            val get = spClass.getMethod("get", String::class.java)
+            for (k in listOf(
+                "vendor.camera.aux.packagelist",
+                "persist.vendor.camera.aux.packagelist",
+                "ro.build.fingerprint", "ro.product.model", "ro.product.device",
+                "ro.hardware", "ro.build.display.id", "ro.soc.model", "ro.board.platform"
+            )) {
+                val v = try { get.invoke(null, k) as? String } catch (t: Throwable) { null }
+                log("  $k = ${if (v.isNullOrEmpty()) "<空/不可读>" else v}")
+            }
+        } catch (t: Throwable) { log("  SystemProperties 不可用: $t") }
+        log("===== 系统信息结束 =====")
     }
 
     // ---------- 能力名映射 ----------
@@ -492,6 +770,24 @@ class MainActivity : Activity() {
         17 -> "REMOSAIC_REPROCESSING"; 18 -> "DYNAMIC_RANGE_TEN_BIT"
         19 -> "STREAM_USE_CASE"; 20 -> "COLOR_SPACE_PROFILES"
         else -> "cap$c"
+    }
+
+    private fun camErrName(e: Int) = when (e) {
+        CameraDevice.StateCallback.ERROR_CAMERA_IN_USE -> "ERROR_CAMERA_IN_USE(1,被占用)"
+        CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE -> "ERROR_MAX_CAMERAS_IN_USE(2,达同时开启上限)"
+        CameraDevice.StateCallback.ERROR_CAMERA_DISABLED -> "ERROR_CAMERA_DISABLED(3,被策略禁用)"
+        CameraDevice.StateCallback.ERROR_CAMERA_DEVICE -> "ERROR_CAMERA_DEVICE(4,设备错误)"
+        CameraDevice.StateCallback.ERROR_CAMERA_SERVICE -> "ERROR_CAMERA_SERVICE(5,服务错误)"
+        else -> "ERROR_$e"
+    }
+
+    private fun caeReason(r: Int) = when (r) {
+        CameraAccessException.CAMERA_IN_USE -> "CAMERA_IN_USE(4,被占用)"
+        CameraAccessException.MAX_CAMERAS_IN_USE -> "MAX_CAMERAS_IN_USE(5,达上限)"
+        CameraAccessException.CAMERA_DISABLED -> "CAMERA_DISABLED(1,被禁用)"
+        CameraAccessException.CAMERA_DISCONNECTED -> "CAMERA_DISCONNECTED(2,未连接)"
+        CameraAccessException.CAMERA_ERROR -> "CAMERA_ERROR(3)"
+        else -> "reason=$r"
     }
 
     // ---------- 日志导出 ----------
