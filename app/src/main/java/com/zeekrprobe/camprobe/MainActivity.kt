@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
@@ -26,9 +27,14 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.util.Size
+import android.view.Gravity
 import android.view.Surface
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -43,33 +49,45 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
  * CamProbe - 极氪车机摄像头 + 车辆数据探测器
  *
- * 摄像头(普通 CAMERA 权限, 不需要 Shizuku/root):
- *  [1] 枚举: getCameraIdList() + 能力表(朝向/分辨率/格式), 识别四合一合成流
- *  [2] 单摄开流: 逐颗打开推流 3 秒, 验证能打开且能出帧
- *  [3] 并发: 同时保持多路开启 + 同时推流
- *
- * 车辆数据(纯反射调用 android.car, 普通应用权限):
- *  [4] 车辆数据: 探测 CarService / 可见属性表 / 标准属性 ID(电量.车速.门锁.挡位.胎压等) / 5 秒订阅实时值
- *  [5] 传感器: SensorManager 全量清单(车厂自定义传感器会暴露在这里)
- *  [6] 系统信息: Build 指纹 / 全部 system features / SystemProperties(含相机白名单属性)
+ * 摄像头(普通 CAMERA 权限):
+ *  [1] 枚举  [2] 单摄开流(0帧自动重试)  [3] 并发测试  [7] 预览识摄(全屏逐颗看画面)
+ * 车辆数据(纯反射 android.car, Car 单例复用):
+ *  [4] 车辆数据  [5] 传感器  [6] 系统信息
  */
 @Suppress("DEPRECATION")
 class MainActivity : Activity() {
 
     private lateinit var logView: TextView
     private lateinit var scroll: ScrollView
+    private var mainRoot: View? = null
     private val ui = Handler(Looper.getMainLooper())
     private val logBuf = StringBuilder()
     private val tsFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private val busy = AtomicBoolean(false)
 
     private var camThread: HandlerThread? = null
     private var camHandler: Handler? = null
+
+    // 预览识摄
+    private var previewActive = false
+    private var previewIds = listOf<String>()
+    private var previewIdx = -1
+    private var previewTex: TextureView? = null
+    private var previewInfo: TextView? = null
+    private var previewDev: CameraDevice? = null
+    private var previewSession: CameraCaptureSession? = null
+    private var previewPending: Pair<String, CameraDevice>? = null
+    private val previewAdvance = Runnable { nextPreview() }
+
+    // Car 连接单例
+    private var carObj: Any? = null
 
     companion object {
         private const val TAG = "CamProbe"
@@ -119,14 +137,14 @@ class MainActivity : Activity() {
         buildUi()
         camThread = HandlerThread("cam-probe").also { it.start() }
         camHandler = Handler(camThread!!.looper)
-        log("CamProbe v1.1.0 启动")
-        log("摄像头: [1]枚举 [2]单摄开流 [3]并发 | 车辆: [4]车辆数据 [5]传感器 [6]系统信息")
-        log("环视冲突测试: 先挂 R 挡唤起 360 影像, 回本 App 再点 [2]")
+        log("CamProbe v1.2.0 启动")
+        log("摄像头: [1]枚举 [2]开流 [3]并发 [7]预览识摄 | 车辆: [4]车辆数据 [5]传感器 [6]系统信息")
         ensurePermission()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        previewActive = false
         camThread?.quitSafely()
     }
 
@@ -145,14 +163,15 @@ class MainActivity : Activity() {
             return b
         }
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row1.addView(btn("1 枚举摄像头") { runIfPermitted { enumerate() } })
-        row1.addView(btn("2 单摄开流") { runIfPermitted { openEach() } })
-        row1.addView(btn("3 并发测试") { runIfPermitted { concurrent() } })
+        row1.addView(btn("1 枚举摄像头") { runCamTest { enumerate() } })
+        row1.addView(btn("2 单摄开流") { runCamTest { openEach() } })
+        row1.addView(btn("3 并发测试") { runCamTest { concurrent() } })
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(btn("4 车辆数据") { runBg { probeCar() } })
-        row2.addView(btn("5 传感器") { runBg { probeSensors() } })
-        row2.addView(btn("6 系统信息") { runBg { probeSystem() } })
+        row2.addView(btn("4 车辆数据") { runGuarded { probeCar() } })
+        row2.addView(btn("5 传感器") { runGuarded { probeSensors() } })
+        row2.addView(btn("6 系统信息") { runGuarded { probeSystem() } })
         val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row3.addView(btn("7 预览识摄") { startPreviewMode() })
         row3.addView(btn("导出日志") { exportLog() })
         row3.addView(btn("复制日志") { copyLog() })
         row3.addView(btn("清空") { logBuf.clear(); logView.text = "" })
@@ -167,6 +186,7 @@ class MainActivity : Activity() {
         }
         scroll.addView(logView)
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        mainRoot = root
         setContentView(root)
     }
 
@@ -175,15 +195,22 @@ class MainActivity : Activity() {
         logBuf.append(line).append('\n')
         Log.d(TAG, line)
         ui.post {
-            logView.append(line + "\n")
-            scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+            if (::logView.isInitialized) {
+                logView.append(line + "\n")
+                scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+            }
         }
     }
 
     private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
 
-    private fun runBg(action: () -> Unit) =
-        thread { try { action() } catch (t: Throwable) { log("!! 线程异常: $t") } }
+    private fun runGuarded(action: () -> Unit) {
+        if (!busy.compareAndSet(false, true)) { toast("测试进行中, 请稍候"); return }
+        thread {
+            try { action() } catch (t: Throwable) { log("!! 线程异常: $t") }
+            finally { busy.set(false) }
+        }
+    }
 
     // ---------- 权限 ----------
 
@@ -203,13 +230,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun runIfPermitted(action: () -> Unit) {
-        if (!hasCamPerm()) {
-            toast("请先授予相机权限")
-            ensurePermission()
-            return
-        }
-        runBg(action)
+    private fun runCamTest(action: () -> Unit) {
+        if (!hasCamPerm()) { toast("请先授予相机权限"); ensurePermission(); return }
+        runGuarded(action)
     }
 
     // ---------- 1. 枚举摄像头 ----------
@@ -288,7 +311,7 @@ class MainActivity : Activity() {
             ?: sizes.minByOrNull { it.width.toLong() * it.height })
     }
 
-    // ---------- 2. 单摄开流 ----------
+    // ---------- 2. 单摄开流(0帧自动重试) ----------
 
     private fun openEach() {
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -335,7 +358,12 @@ class MainActivity : Activity() {
             reader.setOnImageAvailableListener({ r ->
                 r.acquireLatestImage()?.let { it.close(); frames.incrementAndGet() }
             }, camHandler)
-            stream3s(dev, reader.surface, frames)
+            val ok = stream3s(dev, reader.surface, frames)
+            if (!ok) {
+                log("    1秒后自动重试...")
+                Thread.sleep(1000)
+                stream3s(dev, reader.surface, frames)
+            }
         } catch (t: Throwable) {
             log("    ImageReader 推流异常: $t")
         } finally {
@@ -352,7 +380,12 @@ class MainActivity : Activity() {
             surf = Surface(st)
             val frames = AtomicInteger(0)
             st.setOnFrameAvailableListener({ frames.incrementAndGet() }, camHandler)
-            stream3s(dev, surf, frames)
+            val ok = stream3s(dev, surf, frames)
+            if (!ok) {
+                log("    1秒后自动重试...")
+                Thread.sleep(1000)
+                stream3s(dev, surf, frames)
+            }
         } catch (t: Throwable) {
             log("    SurfaceTexture 推流异常: $t")
         } finally {
@@ -496,7 +529,126 @@ class MainActivity : Activity() {
         else OpenResult(null, err[0] ?: "未知错误")
     }
 
-    // ---------- 4. 车辆数据探测(纯反射, 不依赖 android.car 编译时类库) ----------
+    // ---------- 7. 预览识摄 ----------
+
+    private fun startPreviewMode() {
+        if (!hasCamPerm()) { toast("请先授予相机权限"); ensurePermission(); return }
+        if (!busy.compareAndSet(false, true)) { toast("测试进行中, 请稍候"); return }
+        val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        previewIds = try { cm.cameraIdList.toList() } catch (t: Throwable) { emptyList() }
+        if (previewIds.isEmpty()) { toast("未发现摄像头"); busy.set(false); return }
+        previewActive = true
+        previewIdx = -1
+        val root = FrameLayout(this)
+        val tv = TextureView(this)
+        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                previewPending?.let { (id, d) -> previewPending = null; doStartPreview(id, d) }
+            }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
+        root.addView(tv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val info = TextView(this).apply {
+            textSize = 22f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x99000000.toInt())
+            setPadding(32, 16, 32, 16)
+        }
+        root.addView(info, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        val btnExit = Button(this).apply { text = "退出预览" }
+        btnExit.setOnClickListener { stopPreviewMode() }
+        root.addView(btnExit, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END))
+        root.setOnClickListener { if (previewActive) nextPreview() }
+        previewTex = tv
+        previewInfo = info
+        setContentView(root)
+        nextPreview()
+    }
+
+    private fun nextPreview() {
+        if (!previewActive) return
+        ui.removeCallbacks(previewAdvance)
+        closePreviewDevice()
+        previewIdx++
+        if (previewIdx >= previewIds.size) previewIdx = 0
+        val id = previewIds[previewIdx]
+        val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val facing = try { facingStr(cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)) } catch (t: Throwable) { "?" }
+        previewInfo?.text = "相机 $id | $facing | ${previewIdx + 1}/${previewIds.size}\n点屏幕=下一颗, 5秒自动切换"
+        log("预览: 打开相机 $id")
+        try {
+            cm.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) {
+                    ui.post {
+                        if (!previewActive) { try { d.close() } catch (_: Throwable) {}; return@post }
+                        previewDev = d
+                        val tv = previewTex
+                        if (tv != null && tv.isAvailable) doStartPreview(id, d) else previewPending = id to d
+                    }
+                }
+                override fun onDisconnected(d: CameraDevice) { try { d.close() } catch (_: Throwable) {} }
+                override fun onError(d: CameraDevice, e: Int) {
+                    try { d.close() } catch (_: Throwable) {}
+                    log("预览: 相机 $id 打开失败 ${camErrName(e)}")
+                }
+            }, camHandler)
+        } catch (t: Throwable) { log("预览: 相机 $id openCamera 异常: $t") }
+        ui.postDelayed(previewAdvance, 5000)
+    }
+
+    private fun pickPreviewSize(sizes: Array<Size>?): Size {
+        if (sizes == null || sizes.isEmpty()) return Size(1280, 720)
+        val normal = sizes.filter { it.width <= 1920 && it.height <= 1920 }
+        return (normal.maxByOrNull { it.width.toLong() * it.height }
+            ?: sizes.maxByOrNull { it.width.toLong() * it.height })!!
+    }
+
+    private fun doStartPreview(id: String, dev: CameraDevice) {
+        val tv = previewTex ?: return
+        val st = tv.surfaceTexture ?: return
+        try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val map = cm.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = try { map?.getOutputSizes(SurfaceTexture::class.java) } catch (t: Throwable) { null }
+            val size = pickPreviewSize(sizes)
+            st.setDefaultBufferSize(size.width, size.height)
+            val surface = Surface(st)
+            dev.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (!previewActive) { try { s.close() } catch (_: Throwable) {}; return }
+                    previewSession = s
+                    try {
+                        val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply { addTarget(surface) }.build()
+                        s.setRepeatingRequest(req, null, camHandler)
+                    } catch (t: Throwable) { log("预览: 推流失败 $t") }
+                }
+                override fun onConfigureFailed(s: CameraCaptureSession) { log("预览: 会话配置失败") }
+            }, camHandler)
+        } catch (t: Throwable) { log("预览: 建会话异常 $t") }
+    }
+
+    private fun closePreviewDevice() {
+        try { previewSession?.close() } catch (_: Throwable) {}
+        previewSession = null
+        try { previewDev?.close() } catch (_: Throwable) {}
+        previewDev = null
+        previewPending = null
+    }
+
+    private fun stopPreviewMode() {
+        previewActive = false
+        ui.removeCallbacks(previewAdvance)
+        closePreviewDevice()
+        previewTex = null
+        previewInfo = null
+        mainRoot?.let { setContentView(it) }
+        busy.set(false)
+        log("退出预览")
+    }
+
+    // ---------- 4. 车辆数据探测 ----------
 
     private fun rootCause(t: Throwable): Throwable {
         var c = t
@@ -505,6 +657,44 @@ class MainActivity : Activity() {
     }
 
     private fun propName(pid: Int) = PROP_NAME[pid] ?: "PROP_$pid"
+
+    private fun getOrConnectCar(carClass: Class<*>): Any? {
+        val existing = carObj
+        if (existing != null) {
+            try {
+                if (carClass.getMethod("isConnected").invoke(existing) as Boolean) {
+                    log("[OK] 复用已连接的 CarService")
+                    return existing
+                }
+            } catch (_: Throwable) {}
+        }
+        val car: Any = existing ?: try {
+            carClass.getMethod("createCar", Context::class.java).invoke(null, applicationContext)
+                .also { carObj = it }
+        } catch (t: Throwable) {
+            log("[X] createCar 失败: ${rootCause(t).javaClass.simpleName}: ${rootCause(t).message?.take(100)}")
+            return null
+        }
+        try {
+            carClass.getMethod("connect").invoke(car)
+        } catch (t: Throwable) {
+            val r = rootCause(t)
+            if (r is IllegalStateException && (r.message ?: "").contains("already connected", true)) {
+                log("  (Car 已在连接中, 直接等待)")
+            } else {
+                log("  connect 异常: ${r.javaClass.simpleName}: ${r.message?.take(80)}")
+            }
+        }
+        val isConn = carClass.getMethod("isConnected")
+        var i = 0
+        while (i < 50) {
+            try { if (isConn.invoke(car) as Boolean) { log("[OK] CarService 已连接"); return car } } catch (_: Throwable) {}
+            Thread.sleep(200); i++
+        }
+        log("[X] CarService 连接 10s 超时 -> 框架存在但服务不可用")
+        carObj = null
+        return null
+    }
 
     private fun probeCar() {
         log("===== 车辆数据探测 =====")
@@ -516,26 +706,9 @@ class MainActivity : Activity() {
         }
         log("[OK] android.car.Car 类存在")
 
-        val car: Any = try {
-            val c = carClass.getMethod("createCar", Context::class.java).invoke(null, this)
-            carClass.getMethod("connect").invoke(c)
-            val isConn = carClass.getMethod("isConnected")
-            var ok = false
-            var i = 0
-            while (i < 30) {
-                if (isConn.invoke(c) as Boolean) { ok = true; break }
-                Thread.sleep(200); i++
-            }
-            if (!ok) { log("[X] CarService 连接 6s 超时 -> 框架存在但服务不可用"); return }
-            log("[OK] CarService 已连接")
-            c
-        } catch (t: Throwable) {
-            log("[X] 创建/连接 Car 失败: ${rootCause(t).javaClass.simpleName}: ${rootCause(t).message?.take(100)}")
-            return
-        }
+        val car = getOrConnectCar(carClass) ?: return
 
         try {
-            // 可用 Car 服务清单
             val getMgr = carClass.getMethod("getCarManager", String::class.java)
             val services = listOf(
                 "property", "info", "hvac", "sensor", "audio", "power", "package",
@@ -553,7 +726,6 @@ class MainActivity : Activity() {
             if (cpm == null) { log("[X] 无 property 服务"); return }
             val cpmClass = Class.forName("android.car.hardware.property.CarPropertyManager")
 
-            // A. 对第三方可见的属性表
             val configs: List<*>? = try {
                 cpmClass.getMethod("getPropertyList").invoke(cpm) as List<*>
             } catch (t: Throwable) {
@@ -578,17 +750,15 @@ class MainActivity : Activity() {
                 }
             }
 
-            // B. 标准 ID 探测(无论是否可见都试读: SecurityException=存在但被权限挡住)
             log("[*] 标准属性探测(电量/车速/门锁等 31 项):")
             for ((name, pid) in KNOWN_PROPS) {
                 if (pid in visibleIds) continue
                 readProp(cpmClass, cpm, pid, 0, "  ")
             }
 
-            // C. 订阅可见属性 5 秒, 抓实时值
             if (configs != null && configs.isNotEmpty()) subscribeLive(cpmClass, cpm, configs, mId)
-        } finally {
-            try { carClass.getMethod("disconnect").invoke(car) } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            log("!! 车辆探测异常: $t")
         }
         log("===== 车辆数据探测结束 =====")
     }
@@ -750,7 +920,7 @@ class MainActivity : Activity() {
     private fun facingStr(v: Int?) = when (v) {
         0 -> "0 FRONT(朝舱内/前置)"
         1 -> "1 BACK"
-        2 -> "2 EXTERNAL(外挂/车外-极氪环视合成流就是这个)"
+        2 -> "2 EXTERNAL(外挂/车外)"
         null -> "null"
         else -> "未知($v)"
     }
