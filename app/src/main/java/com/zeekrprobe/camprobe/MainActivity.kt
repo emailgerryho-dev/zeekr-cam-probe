@@ -52,6 +52,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
+import rikka.shizuku.Shizuku
 
 /**
  * CamProbe - 极氪车机摄像头 + 车辆数据探测器
@@ -59,7 +60,8 @@ import kotlin.concurrent.thread
  * 摄像头(普通 CAMERA 权限):
  *  [1] 枚举  [2] 单摄开流(0帧自动重试)  [3] 并发测试  [7] 预览识摄(全屏逐颗看画面)
  * 车辆数据(纯反射 android.car, Car 单例复用):
- *  [4] 车辆数据  [5] 传感器  [6] 系统信息
+ *  [4] 框架直连(被极氪 signature 权限挡)  [8] Shizuku shell 绕过权限墙
+ *  [5] 传感器  [6] 系统信息
  */
 @Suppress("DEPRECATION")
 class MainActivity : Activity() {
@@ -85,6 +87,28 @@ class MainActivity : Activity() {
     private var previewSession: CameraCaptureSession? = null
     private var previewPending: Pair<String, CameraDevice>? = null
     private val previewAdvance = Runnable { nextPreview() }
+    private var previewToken = 0
+    private val previewFrames = AtomicInteger(0)
+    private var previewFacing = ""
+    private var watchdog: Runnable? = null
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!previewActive) return
+            val id = previewIds.getOrNull(previewIdx) ?: "?"
+            previewInfo?.text = "相机 $id | $previewFacing | ${previewIdx + 1}/${previewIds.size} | 已出帧 ${previewFrames.get()}\n点屏幕=下一颗, 5秒自动切换, 4.5秒无帧自动跳过"
+            ui.postDelayed(this, 1000)
+        }
+    }
+
+    // Shizuku 授权结果
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { req, grant ->
+        if (req == REQ_SHIZUKU) {
+            if (grant == PackageManager.PERMISSION_GRANTED) {
+                log("Shizuku 已授权")
+                runGuarded { probeCarShell() }
+            } else log("Shizuku 授权被拒绝")
+        }
+    }
 
     // Car 连接单例
     private var carObj: Any? = null
@@ -92,6 +116,7 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "CamProbe"
         private const val REQ_CAMERA = 1001
+        private const val REQ_SHIZUKU = 1002
 
         // AOSP VehiclePropertyIds (十进制, 已对源码校准)
         private val KNOWN_PROPS = listOf(
@@ -137,8 +162,9 @@ class MainActivity : Activity() {
         buildUi()
         camThread = HandlerThread("cam-probe").also { it.start() }
         camHandler = Handler(camThread!!.looper)
-        log("CamProbe v1.2.0 启动")
-        log("摄像头: [1]枚举 [2]开流 [3]并发 [7]预览识摄 | 车辆: [4]车辆数据 [5]传感器 [6]系统信息")
+        try { Shizuku.addRequestPermissionResultListener(shizukuPermListener) } catch (_: Throwable) {}
+        log("CamProbe v1.3.0 启动")
+        log("摄像头: [1]枚举 [2]开流 [3]并发 [7]预览识摄 | 车辆: [4]框架直连 [8]Shizuku绕过 | [5]传感器 [6]系统信息")
         ensurePermission()
     }
 
@@ -168,6 +194,7 @@ class MainActivity : Activity() {
         row1.addView(btn("3 并发测试") { runCamTest { concurrent() } })
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row2.addView(btn("4 车辆数据") { runGuarded { probeCar() } })
+        row2.addView(btn("8 Shizuku车辆") { runGuarded { probeCarShell() } })
         row2.addView(btn("5 传感器") { runGuarded { probeSensors() } })
         row2.addView(btn("6 系统信息") { runGuarded { probeSystem() } })
         val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -529,7 +556,7 @@ class MainActivity : Activity() {
         else OpenResult(null, err[0] ?: "未知错误")
     }
 
-    // ---------- 7. 预览识摄 ----------
+    // ---------- 7. 预览识摄(v1.3 加固: 开关相机全在后台线程, 无帧看门狗) ----------
 
     private fun startPreviewMode() {
         if (!hasCamPerm()) { toast("请先授予相机权限"); ensurePermission(); return }
@@ -539,6 +566,7 @@ class MainActivity : Activity() {
         if (previewIds.isEmpty()) { toast("未发现摄像头"); busy.set(false); return }
         previewActive = true
         previewIdx = -1
+        previewFrames.set(0)
         val root = FrameLayout(this)
         val tv = TextureView(this)
         tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -547,7 +575,7 @@ class MainActivity : Activity() {
             }
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) { previewFrames.incrementAndGet() }
         }
         root.addView(tv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val info = TextView(this).apply {
@@ -564,37 +592,55 @@ class MainActivity : Activity() {
         previewTex = tv
         previewInfo = info
         setContentView(root)
+        ui.post(ticker)
         nextPreview()
     }
 
     private fun nextPreview() {
         if (!previewActive) return
         ui.removeCallbacks(previewAdvance)
-        closePreviewDevice()
+        watchdog?.let { ui.removeCallbacks(it) }
+        val token = ++previewToken
         previewIdx++
         if (previewIdx >= previewIds.size) previewIdx = 0
         val id = previewIds[previewIdx]
+        previewFrames.set(0)
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val facing = try { facingStr(cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)) } catch (t: Throwable) { "?" }
-        previewInfo?.text = "相机 $id | $facing | ${previewIdx + 1}/${previewIds.size}\n点屏幕=下一颗, 5秒自动切换"
-        log("预览: 打开相机 $id")
-        try {
-            cm.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(d: CameraDevice) {
-                    ui.post {
-                        if (!previewActive) { try { d.close() } catch (_: Throwable) {}; return@post }
+        previewFacing = try { facingStr(cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)) } catch (t: Throwable) { "?" }
+        previewInfo?.text = "相机 $id | $previewFacing | ${previewIdx + 1}/${previewIds.size} | 打开中...\n点屏幕=下一颗, 5秒自动切换, 4.5秒无帧自动跳过"
+        log("预览: 切换到相机 $id")
+        // 关闭上一颗 + 打开下一颗, 全部在后台线程(UI线程绝不碰 close/open)
+        camHandler?.post {
+            closePreviewDeviceSync()
+            if (!previewActive || token != previewToken) return@post
+            try {
+                cm.openCamera(id, object : CameraDevice.StateCallback() {
+                    override fun onOpened(d: CameraDevice) {
+                        if (!previewActive || token != previewToken) { thread { try { d.close() } catch (_: Throwable) {} }; return }
                         previewDev = d
-                        val tv = previewTex
-                        if (tv != null && tv.isAvailable) doStartPreview(id, d) else previewPending = id to d
+                        ui.post {
+                            if (!previewActive || token != previewToken) { thread { try { d.close() } catch (_: Throwable) {} }; return@post }
+                            val tv2 = previewTex
+                            if (tv2 != null && tv2.isAvailable) doStartPreview(id, d) else previewPending = id to d
+                        }
                     }
-                }
-                override fun onDisconnected(d: CameraDevice) { try { d.close() } catch (_: Throwable) {} }
-                override fun onError(d: CameraDevice, e: Int) {
-                    try { d.close() } catch (_: Throwable) {}
-                    log("预览: 相机 $id 打开失败 ${camErrName(e)}")
-                }
-            }, camHandler)
-        } catch (t: Throwable) { log("预览: 相机 $id openCamera 异常: $t") }
+                    override fun onDisconnected(d: CameraDevice) { thread { try { d.close() } catch (_: Throwable) {} } }
+                    override fun onError(d: CameraDevice, e: Int) {
+                        thread { try { d.close() } catch (_: Throwable) {} }
+                        log("预览: 相机 $id 打开失败 ${camErrName(e)}")
+                    }
+                }, camHandler)
+            } catch (t: Throwable) { log("预览: 相机 $id openCamera 异常: $t") }
+        }
+        // 无帧看门狗: 4.5秒还0帧(共享相机/HAL卡死)自动跳过
+        val wd = Runnable {
+            if (previewActive && token == previewToken && previewFrames.get() == 0) {
+                log("预览: 相机 $id 4.5秒无帧(被系统占用或HAL卡死), 自动跳过")
+                nextPreview()
+            }
+        }
+        watchdog = wd
+        ui.postDelayed(wd, 4500)
         ui.postDelayed(previewAdvance, 5000)
     }
 
@@ -622,30 +668,126 @@ class MainActivity : Activity() {
                     try {
                         val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply { addTarget(surface) }.build()
                         s.setRepeatingRequest(req, null, camHandler)
+                        log("预览: 相机 $id 开始推流 ${size.width}x${size.height}")
                     } catch (t: Throwable) { log("预览: 推流失败 $t") }
                 }
-                override fun onConfigureFailed(s: CameraCaptureSession) { log("预览: 会话配置失败") }
+                override fun onConfigureFailed(s: CameraCaptureSession) { log("预览: 相机 $id 会话配置失败") }
             }, camHandler)
         } catch (t: Throwable) { log("预览: 建会话异常 $t") }
     }
 
-    private fun closePreviewDevice() {
-        try { previewSession?.close() } catch (_: Throwable) {}
-        previewSession = null
-        try { previewDev?.close() } catch (_: Throwable) {}
-        previewDev = null
+    // 后台线程专用: close 可能因 HAL 卡死而阻塞, 单开线程 + 2.5s 超时放弃
+    private fun closePreviewDeviceSync() {
+        val s = previewSession; previewSession = null
+        val d = previewDev; previewDev = null
         previewPending = null
+        try { s?.stopRepeating() } catch (_: Throwable) {}
+        try { s?.close() } catch (_: Throwable) {}
+        if (d != null) {
+            val t = thread { try { d.close() } catch (_: Throwable) {} }
+            try {
+                t.join(2500)
+                if (t.isAlive) log("预览: 相机关闭超时2.5s(HAL卡死), 放弃句柄继续(不影响切换)")
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun stopPreviewMode() {
         previewActive = false
+        previewToken++
         ui.removeCallbacks(previewAdvance)
-        closePreviewDevice()
+        watchdog?.let { ui.removeCallbacks(it) }
+        ui.removeCallbacks(ticker)
+        thread { closePreviewDeviceSync() }
         previewTex = null
         previewInfo = null
         mainRoot?.let { setContentView(it) }
         busy.set(false)
         log("退出预览")
+    }
+
+    // ---------- 8. 车辆数据(Shizuku shell, 绕过第三方权限墙) ----------
+
+    private fun shExec(cmd: Array<String>, timeoutMs: Long = 8000, maxLines: Int = 200): String {
+        return try {
+            val m = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java, Array<String>::class.java, String::class.java
+            )
+            m.isAccessible = true
+            val p = m.invoke(null, cmd, null, null) as Process
+            val out = StringBuilder()
+            val err = StringBuilder()
+            val t1 = thread(isDaemon = true) {
+                try {
+                    val r = p.inputStream.bufferedReader()
+                    var n = 0
+                    while (n < maxLines) { val line = r.readLine() ?: break; out.append(line).append('\n'); n++ }
+                } catch (_: Throwable) {}
+            }
+            val t2 = thread(isDaemon = true) {
+                try {
+                    val r = p.errorStream.bufferedReader()
+                    var n = 0
+                    while (n < 60) { val line = r.readLine() ?: break; err.append(line).append('\n'); n++ }
+                } catch (_: Throwable) {}
+            }
+            t1.join(timeoutMs)
+            if (t1.isAlive) out.append("[超时截断]")
+            try { p.destroy() } catch (_: Throwable) {}
+            t2.join(500)
+            (out.toString() + if (err.isNotBlank()) "\n[stderr] $err" else "").trim()
+        } catch (t: Throwable) { "EXEC_FAIL: $t" }
+    }
+
+    private fun probeCarShell() {
+        log("===== 车辆数据(Shizuku shell) =====")
+        val ping = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
+        if (!ping) {
+            log("[X] Shizuku 未运行或未安装 — 请先在车机打开 Shizuku 并启动服务")
+            return
+        }
+        val shzUid = try { Shizuku.getUid() } catch (t: Throwable) { -1 }
+        val shzVer = try { Shizuku.getVersion() } catch (t: Throwable) { -1 }
+        log("[OK] Shizuku 在运行, 服务uid=$shzUid 版本=$shzVer")
+        val granted = try { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED } catch (t: Throwable) { false }
+        if (!granted) {
+            log("请求 Shizuku 授权中...(请在弹窗点允许/始终允许, 授权后请再按一次本按钮)")
+            ui.post { try { Shizuku.requestPermission(REQ_SHIZUKU) } catch (t: Throwable) { log("授权请求失败: $t") } }
+            return
+        }
+        log("[OK] Shizuku 已授权, 以 shell 身份执行 car_service 命令(服务自身权限, 不受第三方权限墙限制)")
+
+        val help = shExec(arrayOf("cmd", "car_service"), 8000, 100)
+        log("[*] cmd car_service 帮助/输出:\n${help.take(1500)}")
+
+        val test = shExec(arrayOf("cmd", "car_service", "get-property-value", "291504647", "0"))
+        log("[*] 试读 车速PERF_VEHICLE_SPEED(291504647): ${test.take(200)}")
+        val useDumpsys = test.isBlank() || test.contains("Unknown", true) || test.contains("usage:", true)
+        if (useDumpsys) log("[*] cmd 形态不可用, 改用 dumpsys car_service get-property-value")
+
+        fun cmdFor(pid: Int) = if (useDumpsys)
+            arrayOf("dumpsys", "car_service", "get-property-value", pid.toString(), "0")
+        else
+            arrayOf("cmd", "car_service", "get-property-value", pid.toString(), "0")
+
+        log("[*] 31 项标准属性批量读取(电量/车速/门锁/点火/胎压...):")
+        var ok = 0; var fail = 0
+        for ((name, pid) in KNOWN_PROPS) {
+            val outStr = shExec(cmdFor(pid), 8000, 20)
+            val oneLine = outStr.replace('\n', ' ').take(160)
+            if (outStr.contains("CarPropertyValue", true) || outStr.contains("mValue", true) || outStr.contains("value", true)) {
+                log("  [有值] $name: $oneLine"); ok++
+            } else {
+                log("  [无值] $name: $oneLine"); fail++
+            }
+        }
+        log("[*] 汇总: 有值 $ok 项, 无值/异常 $fail 项")
+
+        log("[*] dumpsys car_service 前400行(找极氪自定义 vendor 属性ID, 如锁车/哨兵/充电状态):")
+        val dump = shExec(arrayOf("sh", "-c", "dumpsys car_service | head -400"), 20000, 420)
+        log(dump.ifBlank { "(空)" })
+        log("===== shell 探测结束, 请导出日志发回 =====")
     }
 
     // ---------- 4. 车辆数据探测 ----------
