@@ -29,6 +29,7 @@ import android.util.Log
 import android.util.Size
 import android.view.Gravity
 import android.view.Surface
+import android.view.SurfaceTexture
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
@@ -60,8 +61,8 @@ import rikka.shizuku.Shizuku
  * 摄像头(普通 CAMERA 权限):
  *  [1] 枚举  [2] 单摄开流(0帧自动重试)  [3] 并发测试  [7] 预览识摄(全屏逐颗看画面)
  * 车辆数据(纯反射 android.car, Car 单例复用):
- *  [4] 车辆数据(含 car 权限矩阵)  [8] Shizuku shell(需车机本地 Shizuku)
- *  [5] 传感器  [6] 系统信息(含 adbd 端口探测)
+ *  [4] 框架直连(被极氪 signature 权限挡)  [8] Shizuku shell 绕过权限墙
+ *  [5] 传感器  [6] 系统信息
  */
 @Suppress("DEPRECATION")
 class MainActivity : Activity() {
@@ -163,8 +164,9 @@ class MainActivity : Activity() {
         camThread = HandlerThread("cam-probe").also { it.start() }
         camHandler = Handler(camThread!!.looper)
         try { Shizuku.addRequestPermissionResultListener(shizukuPermListener) } catch (_: Throwable) {}
-        log("CamProbe v1.4.0 启动 (platform-key 签名版)")
+        log("CamProbe v1.4.1 启动 (platform-key 签名版, 已修复 ShizukuProvider 闪退)")
         log("摄像头: [1]枚举 [2]开流 [3]并发 [7]预览识摄 | 车辆: [4]车辆数据(含权限矩阵) [8]Shizuku | [5]传感器 [6]系统信息")
+        dumpLastCrash()
         ensurePermission()
     }
 
@@ -172,6 +174,20 @@ class MainActivity : Activity() {
         super.onDestroy()
         previewActive = false
         camThread?.quitSafely()
+    }
+
+    private fun dumpLastCrash() {
+        try {
+            val dir = getExternalFilesDir(null) ?: filesDir
+            val f = File(dir, "camprobe_crash.txt")
+            if (f.exists()) {
+                log("===== 检测到上次崩溃堆栈(请把这段发给我) =====")
+                log(f.readText().take(4000))
+                log("===== 崩溃堆栈结束 =====")
+                f.delete()
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     // ---------- UI ----------
@@ -706,7 +722,7 @@ class MainActivity : Activity() {
         log("退出预览")
     }
 
-    // ---------- 8. 车辆数据(Shizuku shell, 需车机本地 Shizuku) ----------
+    // ---------- 8. 车辆数据(Shizuku shell, 绕过第三方权限墙) ----------
 
     private fun shExec(cmd: Array<String>, timeoutMs: Long = 8000, maxLines: Int = 200): String {
         return try {
@@ -744,7 +760,7 @@ class MainActivity : Activity() {
         log("===== 车辆数据(Shizuku shell) =====")
         val ping = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
         if (!ping) {
-            log("[X] Shizuku 未运行或未安装 — 车机无需装 Shizuku, 直接用 [4] 车辆数据(平台签名已解锁权限)")
+            log("[X] Shizuku 未运行或未安装 — 请先在车机打开 Shizuku 并启动服务")
             return
         }
         val shzUid = try { Shizuku.getUid() } catch (t: Throwable) { -1 }
@@ -923,7 +939,7 @@ class MainActivity : Activity() {
             } catch (t: Throwable) {
                 log("[X] getPropertyList 失败: ${rootCause(t).message?.take(100)}"); null
             }
-            log("[*] 对本 App 可见属性(getPropertyList): ${configs?.size ?: 0} 个")
+            log("[*] 对第三方可见属性(getPropertyList): ${configs?.size ?: 0} 个")
 
             val cfgClass = Class.forName("android.car.hardware.CarPropertyConfig")
             val mId = cfgClass.getMethod("getPropertyId")
