@@ -60,8 +60,8 @@ import rikka.shizuku.Shizuku
  * 摄像头(普通 CAMERA 权限):
  *  [1] 枚举  [2] 单摄开流(0帧自动重试)  [3] 并发测试  [7] 预览识摄(全屏逐颗看画面)
  * 车辆数据(纯反射 android.car, Car 单例复用):
- *  [4] 框架直连(被极氪 signature 权限挡)  [8] Shizuku shell 绕过权限墙
- *  [5] 传感器  [6] 系统信息
+ *  [4] 车辆数据(含 car 权限矩阵)  [8] Shizuku shell(需车机本地 Shizuku)
+ *  [5] 传感器  [6] 系统信息(含 adbd 端口探测)
  */
 @Suppress("DEPRECATION")
 class MainActivity : Activity() {
@@ -163,8 +163,8 @@ class MainActivity : Activity() {
         camThread = HandlerThread("cam-probe").also { it.start() }
         camHandler = Handler(camThread!!.looper)
         try { Shizuku.addRequestPermissionResultListener(shizukuPermListener) } catch (_: Throwable) {}
-        log("CamProbe v1.3.0 启动")
-        log("摄像头: [1]枚举 [2]开流 [3]并发 [7]预览识摄 | 车辆: [4]框架直连 [8]Shizuku绕过 | [5]传感器 [6]系统信息")
+        log("CamProbe v1.4.0 启动 (platform-key 签名版)")
+        log("摄像头: [1]枚举 [2]开流 [3]并发 [7]预览识摄 | 车辆: [4]车辆数据(含权限矩阵) [8]Shizuku | [5]传感器 [6]系统信息")
         ensurePermission()
     }
 
@@ -706,7 +706,7 @@ class MainActivity : Activity() {
         log("退出预览")
     }
 
-    // ---------- 8. 车辆数据(Shizuku shell, 绕过第三方权限墙) ----------
+    // ---------- 8. 车辆数据(Shizuku shell, 需车机本地 Shizuku) ----------
 
     private fun shExec(cmd: Array<String>, timeoutMs: Long = 8000, maxLines: Int = 200): String {
         return try {
@@ -744,7 +744,7 @@ class MainActivity : Activity() {
         log("===== 车辆数据(Shizuku shell) =====")
         val ping = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
         if (!ping) {
-            log("[X] Shizuku 未运行或未安装 — 请先在车机打开 Shizuku 并启动服务")
+            log("[X] Shizuku 未运行或未安装 — 车机无需装 Shizuku, 直接用 [4] 车辆数据(平台签名已解锁权限)")
             return
         }
         val shzUid = try { Shizuku.getUid() } catch (t: Throwable) { -1 }
@@ -840,6 +840,56 @@ class MainActivity : Activity() {
 
     private fun probeCar() {
         log("===== 车辆数据探测 =====")
+
+        // 平台签名权限授予矩阵(test-keys ROM + platform key 签名 -> 应全部授予)
+        val carPerms = listOf(
+            "android.car.permission.CAR_INFO",
+            "android.car.permission.CAR_SPEED",
+            "android.car.permission.CAR_MILEAGE",
+            "android.car.permission.CAR_ENGINE_DETAILED",
+            "android.car.permission.CAR_ENERGY",
+            "android.car.permission.CAR_ENERGY_PORTS",
+            "android.car.permission.CAR_EXTERIOR_ENVIRONMENT",
+            "android.car.permission.CAR_EXTERIOR_LIGHTS",
+            "android.car.permission.CAR_POWERTRAIN",
+            "android.car.permission.CAR_TIRES",
+            "android.car.permission.CAR_DYNAMICS_STATE",
+            "android.car.permission.CAR_DRIVING_STATE",
+            "android.car.permission.CAR_UX_RESTRICTIONS",
+            "android.car.permission.CONTROL_CAR_DOORS",
+            "android.car.permission.CONTROL_CAR_CLIMATE",
+            "android.car.permission.CONTROL_CAR_EXTERIOR_LIGHTS",
+            "android.car.permission.CAR_CABIN",
+            "android.car.permission.CAR_HVAC",
+            "android.car.permission.CAR_VENDOR_EXTENSION"
+        )
+        var grantedCnt = 0
+        log("[*] car 权限授予矩阵(平台签名判定):")
+        for (p in carPerms) {
+            val g = try { checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED } catch (t: Throwable) { false }
+            if (g) grantedCnt++
+            log("  ${if (g) "[已授予]" else "[未授予]"} ${p.removePrefix("android.car.permission.")}")
+        }
+        log("[*] 已授予 $grantedCnt/${carPerms.size}  (若全为0 -> 极氪平台证书非AOSP默认platform key, 需走adb备用路线)")
+
+        // 枚举系统中车/极氪相关自定义权限, 供下一版声明
+        try {
+            val allPerms = mutableListOf<android.content.pm.PermissionInfo>()
+            for (grp in packageManager.getAllPermissionGroups(0)) {
+                try { allPerms.addAll(packageManager.queryPermissionsByGroup(grp.name, 0)) } catch (_: Throwable) {}
+            }
+            try { allPerms.addAll(packageManager.queryPermissionsByGroup(null, 0)) } catch (_: Throwable) {}
+            val interesting = allPerms.filter {
+                val n = it.name.lowercase(Locale.US)
+                n.contains("car") || n.contains("zeekr") || n.contains("vehicle")
+            }.distinctBy { it.name }.sortedBy { it.name }
+            log("[*] 系统中车相关权限定义 ${interesting.size} 个(前60):")
+            for (pi in interesting.take(60)) {
+                val g = try { checkSelfPermission(pi.name) == PackageManager.PERMISSION_GRANTED } catch (t: Throwable) { false }
+                log("  ${if (g) "[已授予]" else "[未授予]"} ${pi.name} prot=${pi.protectionLevel}")
+            }
+        } catch (t: Throwable) { log("  权限枚举失败: $t") }
+
         val carClass = try {
             Class.forName("android.car.Car")
         } catch (t: Throwable) {
@@ -873,7 +923,7 @@ class MainActivity : Activity() {
             } catch (t: Throwable) {
                 log("[X] getPropertyList 失败: ${rootCause(t).message?.take(100)}"); null
             }
-            log("[*] 对第三方可见属性(getPropertyList): ${configs?.size ?: 0} 个")
+            log("[*] 对本 App 可见属性(getPropertyList): ${configs?.size ?: 0} 个")
 
             val cfgClass = Class.forName("android.car.hardware.CarPropertyConfig")
             val mId = cfgClass.getMethod("getPropertyId")
@@ -1054,6 +1104,13 @@ class MainActivity : Activity() {
                 log("  $k = ${if (v.isNullOrEmpty()) "<空/不可读>" else v}")
             }
         } catch (t: Throwable) { log("  SystemProperties 不可用: $t") }
+        log("[*] adbd 本机端口探测(备用路线评估):")
+        for (port in listOf(5037, 5555)) {
+            val open = try {
+                java.net.Socket().use { s -> s.connect(java.net.InetSocketAddress("127.0.0.1", port), 1500); true }
+            } catch (t: Throwable) { false }
+            log("  127.0.0.1:$port ${if (open) "开放 -> adbd 在线, 可走本地adb(LADB式)路线" else "关闭"}")
+        }
         log("===== 系统信息结束 =====")
     }
 
